@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import functools
+
 import torch
 
 import ttnn
@@ -14,9 +16,21 @@ from ....layers.module import Module
 from ....layers.normalization import DistributedRMSNorm
 from ....parallel.config import DiTParallelConfig
 from ....parallel.manager import CCLManager
-from ....utils.matmul import get_matmul_config
+from ....utils.matmul import get_matmul_config, register_matmul_configs
 from ....utils.substate import pop_substate, rename_substate
 from ....utils.tensor import bf16_tensor
+from .cfg_batching import CfgBatchedRingSdpa, attend_folded, join_passes, passes_as_batch
+
+# Optimal attention projection blockings for the CFG-batched rows (see cfg_batching) on WH Galaxy 4x8, at 480p and
+# 720p.
+register_matmul_configs(
+    {
+        "8x8": {
+            (8192, 5120, 3840): (8, 10, 10, (2, 2)),  # to_qkv
+            (18944, 5120, 3840): (8, 10, 10, (2, 2)),  # to_qkv
+        }
+    }
+)
 
 
 class WanAttention(Module):
@@ -142,6 +156,14 @@ class WanAttention(Module):
             exp_approx_mode=False,  # NOTE: False is more correct
         )
 
+        self.cfg_batched_ring_sdpa = CfgBatchedRingSdpa(
+            mesh_device=mesh_device,
+            num_heads=self.n_local_heads,
+            head_dim=self.head_dim,
+            chunk_size=ring_sdpa_chunk_size,
+            pass_worker_grid=self.sdpa_worker_grid,
+        )
+
         self.use_exp_ring_sdpa = (
             self.parallel_config.tensor_parallel.factor == 4 and self.parallel_config.sequence_parallel.factor == 32
         )
@@ -179,6 +201,137 @@ class WanAttention(Module):
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
         )
+
+    def _dummy_joint_input(self, *, folded: bool = False) -> ttnn.Tensor:
+        """The empty joint input of the ring SDPA, cast to its input dtype."""
+        dummy_joint = self.cfg_batched_ring_sdpa.dummy_joint_input if folded else self.dummy_joint_input
+        sdpa_input_dtype = getattr(self, "_sdpa_input_dtype", None)
+        if sdpa_input_dtype is not None and dummy_joint.dtype != sdpa_input_dtype:
+            dummy_joint = ttnn.typecast(dummy_joint, sdpa_input_dtype)
+        return dummy_joint
+
+    def _ring_sdpa(
+        self,
+        q_BHNE: ttnn.Tensor,
+        k_BHNE: ttnn.Tensor,
+        v_BHNE: ttnn.Tensor,
+        N: int | ttnn.Tensor,
+        *,
+        folded: bool = False,
+    ) -> ttnn.Tensor:
+        dummy_joint = self._dummy_joint_input(folded=folded)
+        if folded:  # CFG batching, both passes folded into the heads: CCL on the last row
+            program_config = self.cfg_batched_ring_sdpa.program_config
+            ccl_core_grid_offset = self.cfg_batched_ring_sdpa.ccl_core_grid_offset
+            use_column_major_ccl = False
+        else:
+            program_config = self.ring_sdpa_program_config
+            ccl_core_grid_offset = (self.sdpa_worker_grid[0], 0)
+            use_column_major_ccl = True
+        spatial_BHNE, _prompt_BHLE, _lse = ttnn.transformer.ring_joint_scaled_dot_product_attention(
+            q_BHNE,
+            k_BHNE,
+            v_BHNE,
+            dummy_joint,
+            dummy_joint,
+            dummy_joint,
+            persistent_output_buffer_k=self.ccl_manager.get_ag_ping_pong_buffer(
+                k_BHNE.shape, 2, self.parallel_config.sequence_parallel.mesh_axis, dtype=k_BHNE.dtype
+            ),
+            persistent_output_buffer_v=self.ccl_manager.get_ag_ping_pong_buffer(
+                v_BHNE.shape, 2, self.parallel_config.sequence_parallel.mesh_axis, dtype=v_BHNE.dtype
+            ),
+            joint_strategy="rear",
+            logical_n=N,
+            program_config=program_config,
+            compute_kernel_config=self.sdpa_compute_kernel_config,
+            dim=2,
+            multi_device_global_semaphore=self.ccl_manager.get_ag_ping_pong_semaphore(
+                self.parallel_config.sequence_parallel.mesh_axis
+            ),
+            num_links=self.ccl_manager.num_links,
+            cluster_axis=self.parallel_config.sequence_parallel.mesh_axis,
+            mesh_device=self.mesh_device,
+            topology=self.ccl_manager.topology,
+            subdevice_id=self.ccl_manager.ccl_sub_device_id,
+            ccl_core_grid_offset=ccl_core_grid_offset,
+            use_column_major_ccl=use_column_major_ccl,
+        )
+        return spatial_BHNE
+
+    def _sdpa(
+        self,
+        q_BHNE: ttnn.Tensor,
+        k_BHNE: ttnn.Tensor,
+        v_BHNE: ttnn.Tensor,
+        attn_mask: ttnn.Tensor | None = None,
+    ) -> ttnn.Tensor:
+        return ttnn.transformer.scaled_dot_product_attention(
+            q_BHNE,
+            k_BHNE,
+            v_BHNE,
+            is_causal=False,
+            attn_mask=attn_mask,
+            program_config=self.sdpa_program_config,
+            compute_kernel_config=self.sdpa_compute_kernel_config,
+        )
+
+    def _self_attention_sdpa(
+        self,
+        q_BHNE: ttnn.Tensor,
+        k_BHNE: ttnn.Tensor,
+        v_BHNE: ttnn.Tensor,
+        N: int | ttnn.Tensor,
+        *,
+        cfg_batched: bool,
+    ) -> ttnn.Tensor:
+        if self.parallel_config.sequence_parallel.factor == 1:
+            if cfg_batched:
+                return attend_folded(self._sdpa, q_BHNE, k_BHNE, v_BHNE)
+            return self._sdpa(q_BHNE, k_BHNE, v_BHNE)
+
+        # Q and K already cast by norm kernel; cast V (and, in the ring SDPA calls, the dummy joint inputs) to match
+        sdpa_input_dtype = getattr(self, "_sdpa_input_dtype", None)
+        if sdpa_input_dtype is not None and v_BHNE.dtype != sdpa_input_dtype:
+            v_BHNE = ttnn.typecast(v_BHNE, sdpa_input_dtype)
+
+        # HACK: pass null joint inputs to take advantage of ring attention, even though this is self-attention.
+        if self.use_exp_ring_sdpa:
+            dummy_joint = self._dummy_joint_input()
+            spatial_BHNE, _prompt_BHLE, _lse = ttnn.transformer.exp_ring_joint_scaled_dot_product_attention(
+                q_BHNE,
+                k_BHNE,
+                v_BHNE,
+                dummy_joint,
+                dummy_joint,
+                dummy_joint,
+                persistent_output_buffer_k=self.ccl_manager.get_ag_ping_pong_buffer(
+                    k_BHNE.shape, 2, self.parallel_config.sequence_parallel.mesh_axis, dtype=k_BHNE.dtype
+                ),
+                persistent_output_buffer_v=self.ccl_manager.get_ag_ping_pong_buffer(
+                    v_BHNE.shape, 2, self.parallel_config.sequence_parallel.mesh_axis, dtype=v_BHNE.dtype
+                ),
+                joint_strategy="rear",
+                logical_n=N,
+                program_config=self.exp_ring_sdpa_program_config,
+                compute_kernel_config=self.sdpa_compute_kernel_config,
+                dim=2,
+                multi_device_global_semaphore=self.ccl_manager.get_exp_ring_ping_pong_semaphore(
+                    self.parallel_config.sequence_parallel.mesh_axis
+                ),
+                num_links=self.ccl_manager.num_links,
+                cluster_axis=self.parallel_config.sequence_parallel.mesh_axis,
+                mesh_device=self.mesh_device,
+                topology=self.ccl_manager.topology,
+                subdevice_id=self.ccl_manager.ccl_sub_device_id,
+                num_workers_per_link=5,
+                num_buffers_per_channel=32,
+            )
+            return spatial_BHNE
+
+        if cfg_batched:
+            return self.cfg_batched_ring_sdpa(functools.partial(self._ring_sdpa, N=N), q_BHNE, k_BHNE, v_BHNE)
+        return self._ring_sdpa(q_BHNE, k_BHNE, v_BHNE, N)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         rename_substate(state, "to_out.0", "to_out")
@@ -226,6 +379,30 @@ class WanAttention(Module):
             if "bias" in k_state:
                 bias = _interleave_heads([k_state["bias"].unsqueeze(-1), v_state["bias"].unsqueeze(-1)])
                 state["to_kv.bias"] = bias.squeeze(-1)
+
+    def _create_heads(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        out, _, _ = ttnn.experimental.nlp_create_qkv_heads(
+            x,
+            num_heads=self.n_local_heads,
+            num_kv_heads=0,
+            transpose_k_heads=False,
+        )
+        return out
+
+    def _cross_attention_kv(self, prompt_1BLP: ttnn.Tensor, negative_prompt_1BLP: ttnn.Tensor | None = None):
+        """Head-split cross-attention K and V of the prompt: [1, H, L, E] each.
+
+        With the uncond prompt as well (CFG batching), the K / V of both prompts are stacked: [1, H, 2L, E].
+        """
+        prompts = (prompt_1BLP,) if negative_prompt_1BLP is None else (prompt_1BLP, negative_prompt_1BLP)
+        ks, vs = [], []
+        for prompt in prompts:
+            k_1BLF, v_1BLF = self.to_kv(prompt, compute_kernel_config=self.mm_compute_kernel_config)
+            ks.append(self.norm_k(k_1BLF, num_heads_per_device=self.n_local_heads))
+            vs.append(self._create_heads(v_1BLF))
+        if len(prompts) == 1:
+            return ks[0], vs[0]
+        return join_passes(*ks), join_passes(*vs)
 
     def _to_out_fused_addcmul(
         self,
@@ -319,6 +496,8 @@ class WanAttention(Module):
         trans_mat: ttnn.Tensor | None = None,
         addcmul_residual: ttnn.Tensor | None = None,
         addcmul_gate: ttnn.Tensor | None = None,
+        negative_prompt_1BLP: ttnn.Tensor | None = None,
+        cfg_batched: bool = False,
     ) -> ttnn.Tensor:
         """
         spatial_1BND: fractured N on SP, fracturd D on TP
@@ -330,6 +509,8 @@ class WanAttention(Module):
         trans_mat: replicated
         addcmul_residual: (optional) residual tensor for fused matmul+addcmul (self-attn only)
         addcmul_gate: (optional) gate tensor for fused matmul+addcmul (self-attn only)
+        negative_prompt_1BLP: (cross-attn with cfg_batched) the uncond prompt; prompt_1BLP is then the cond one
+        cfg_batched: spatial_1BND holds the rows of both classifier-free guidance passes (see cfg_batching)
 
         If prompt_1BLP is not provided, run self-attention.
         Otherwise, run cross-attention on prompt.
@@ -348,12 +529,35 @@ class WanAttention(Module):
             assert trans_mat is not None
             assert prompt_1BLP is None
 
+        if cfg_batched:
+            assert not self.use_exp_ring_sdpa, "CFG batching is not supported with the experimental ring SDPA"
+            assert cross_attn_mask is None, "CFG batching does not support a cross-attention mask"
+        assert (negative_prompt_1BLP is not None) == (
+            cfg_batched and not self.is_self
+        ), "CFG-batched cross-attention takes the uncond prompt, and nothing else does"
+
         use_nonfused_agmm = (self.ccl_manager.topology == ttnn.Topology.Linear) and (
             self.parallel_config.tensor_parallel.factor > 1
         )
         if use_nonfused_agmm:
             spatial_1BND = self.ccl_manager.all_gather_persistent_buffer(
                 spatial_1BND, dim=3, mesh_axis=self.parallel_config.tensor_parallel.mesh_axis
+            )
+
+        # Set norm output dtype to the input dtype required for ring self-attn.
+        sdpa_input_dtype = getattr(self, "_sdpa_input_dtype", None)
+        use_ring_sdpa = self.parallel_config.sequence_parallel.factor > 1
+        norm_output_dtype = sdpa_input_dtype if (use_ring_sdpa and prompt_1BLP is None) else None
+
+        # Norm spatial before splitting heads
+        def norm_heads(norm, x_1BNF):
+            return norm(
+                passes_as_batch(x_1BNF) if cfg_batched else x_1BNF,
+                num_heads_per_device=self.n_local_heads,
+                rope_cos=rope_cos,
+                rope_sin=rope_sin,
+                trans_mat=trans_mat,
+                dtype=norm_output_dtype,
             )
 
         if self.is_self:
@@ -363,143 +567,24 @@ class WanAttention(Module):
                 compute_kernel_config=self.mm_compute_kernel_config,
                 parallel_config=None if use_nonfused_agmm else self.parallel_config,
             )
+            q_BHNE = norm_heads(self.norm_q, q_1BNF)
+            k_BHNE = norm_heads(self.norm_k, k_1BNF)
+            v_BHNE = self._create_heads(v_1BNF)
+            spatial_BHNE = self._self_attention_sdpa(q_BHNE, k_BHNE, v_BHNE, N, cfg_batched=cfg_batched)
         else:
             # Cross-attention: Q from spatial, fused KV from prompt
             assert prompt_1BLP is not None
-            kv_input = prompt_1BLP
             q_1BNF = self.to_q(
                 spatial_1BND,
                 compute_kernel_config=self.mm_compute_kernel_config,
                 parallel_config=None if use_nonfused_agmm else self.parallel_config,
             )
-            k_1BNF, v_1BNF = self.to_kv(kv_input, compute_kernel_config=self.mm_compute_kernel_config)
-
-        # Set norm output dtype to the input dtype required for ring self-attn.
-        sdpa_input_dtype = getattr(self, "_sdpa_input_dtype", None)
-        use_ring_sdpa = self.parallel_config.sequence_parallel.factor > 1
-        norm_output_dtype = sdpa_input_dtype if (use_ring_sdpa and prompt_1BLP is None) else None
-
-        # Norm spatial before splitting heads
-        q_BHNE = self.norm_q(
-            q_1BNF,
-            num_heads_per_device=self.n_local_heads,
-            rope_cos=rope_cos,
-            rope_sin=rope_sin,
-            trans_mat=trans_mat,
-            dtype=norm_output_dtype,
-        )
-        k_BHNE = self.norm_k(
-            k_1BNF,
-            num_heads_per_device=self.n_local_heads,
-            rope_cos=rope_cos,
-            rope_sin=rope_sin,
-            trans_mat=trans_mat,
-            dtype=norm_output_dtype,
-        )
-
-        def create_heads(inp):
-            out, _, _ = ttnn.experimental.nlp_create_qkv_heads(
-                inp,
-                num_heads=self.n_local_heads,
-                num_kv_heads=0,
-                transpose_k_heads=False,
-            )
-            return out
-
-        v_BHNE = create_heads(v_1BNF)
-
-        if prompt_1BLP is None:
-            # Self attention
-            if self.parallel_config.sequence_parallel.factor > 1:
-                # Q and K already cast by norm kernel; cast V and dummy joint inputs to match
-                dummy_joint = self.dummy_joint_input
-                if sdpa_input_dtype is not None:
-                    if v_BHNE.dtype != sdpa_input_dtype:
-                        v_BHNE = ttnn.typecast(v_BHNE, sdpa_input_dtype)
-                    if dummy_joint.dtype != sdpa_input_dtype:
-                        dummy_joint = ttnn.typecast(dummy_joint, sdpa_input_dtype)
-
-                # HACK: pass null joint inputs to take advantage of ring attention, even though this is self-attention.
-                if self.use_exp_ring_sdpa:
-                    spatial_BHNE, prompt_BHLE, _lse = ttnn.transformer.exp_ring_joint_scaled_dot_product_attention(
-                        q_BHNE,
-                        k_BHNE,
-                        v_BHNE,
-                        dummy_joint,
-                        dummy_joint,
-                        dummy_joint,
-                        persistent_output_buffer_k=self.ccl_manager.get_ag_ping_pong_buffer(
-                            k_BHNE.shape, 2, self.parallel_config.sequence_parallel.mesh_axis, dtype=k_BHNE.dtype
-                        ),
-                        persistent_output_buffer_v=self.ccl_manager.get_ag_ping_pong_buffer(
-                            v_BHNE.shape, 2, self.parallel_config.sequence_parallel.mesh_axis, dtype=v_BHNE.dtype
-                        ),
-                        joint_strategy="rear",
-                        logical_n=N,
-                        program_config=self.exp_ring_sdpa_program_config,
-                        compute_kernel_config=self.sdpa_compute_kernel_config,
-                        dim=2,
-                        multi_device_global_semaphore=self.ccl_manager.get_exp_ring_ping_pong_semaphore(
-                            self.parallel_config.sequence_parallel.mesh_axis
-                        ),
-                        num_links=self.ccl_manager.num_links,
-                        cluster_axis=self.parallel_config.sequence_parallel.mesh_axis,
-                        mesh_device=self.mesh_device,
-                        topology=self.ccl_manager.topology,
-                        subdevice_id=self.ccl_manager.ccl_sub_device_id,
-                        num_workers_per_link=5,
-                        num_buffers_per_channel=32,
-                    )
-                else:
-                    spatial_BHNE, prompt_BHLE, _lse = ttnn.transformer.ring_joint_scaled_dot_product_attention(
-                        q_BHNE,
-                        k_BHNE,
-                        v_BHNE,
-                        dummy_joint,
-                        dummy_joint,
-                        dummy_joint,
-                        persistent_output_buffer_k=self.ccl_manager.get_ag_ping_pong_buffer(
-                            k_BHNE.shape, 2, self.parallel_config.sequence_parallel.mesh_axis, dtype=k_BHNE.dtype
-                        ),
-                        persistent_output_buffer_v=self.ccl_manager.get_ag_ping_pong_buffer(
-                            v_BHNE.shape, 2, self.parallel_config.sequence_parallel.mesh_axis, dtype=v_BHNE.dtype
-                        ),
-                        joint_strategy="rear",
-                        logical_n=N,
-                        program_config=self.ring_sdpa_program_config,
-                        compute_kernel_config=self.sdpa_compute_kernel_config,
-                        dim=2,
-                        multi_device_global_semaphore=self.ccl_manager.get_ag_ping_pong_semaphore(
-                            self.parallel_config.sequence_parallel.mesh_axis
-                        ),
-                        num_links=self.ccl_manager.num_links,
-                        cluster_axis=self.parallel_config.sequence_parallel.mesh_axis,
-                        mesh_device=self.mesh_device,
-                        topology=self.ccl_manager.topology,
-                        subdevice_id=self.ccl_manager.ccl_sub_device_id,
-                        ccl_core_grid_offset=(self.sdpa_worker_grid[0], 0),
-                        use_column_major_ccl=True,
-                    )
+            q_BHNE = norm_heads(self.norm_q, q_1BNF)
+            k_BHNE, v_BHNE = self._cross_attention_kv(prompt_1BLP, negative_prompt_1BLP)
+            if cfg_batched:
+                spatial_BHNE = attend_folded(self._sdpa, q_BHNE, k_BHNE, v_BHNE)
             else:
-                spatial_BHNE = ttnn.transformer.scaled_dot_product_attention(
-                    q_BHNE,
-                    k_BHNE,
-                    v_BHNE,
-                    is_causal=False,
-                    program_config=self.sdpa_program_config,
-                    compute_kernel_config=self.sdpa_compute_kernel_config,
-                )
-        else:
-            # Cross attention
-            spatial_BHNE = ttnn.transformer.scaled_dot_product_attention(
-                q_BHNE,
-                k_BHNE,
-                v_BHNE,
-                is_causal=False,
-                attn_mask=cross_attn_mask,
-                program_config=self.sdpa_program_config,
-                compute_kernel_config=self.sdpa_compute_kernel_config,
-            )
+                spatial_BHNE = self._sdpa(q_BHNE, k_BHNE, v_BHNE, attn_mask=cross_attn_mask)
 
         spatial_1BND = ttnn.transformer.concatenate_heads(spatial_BHNE)
         spatial_1BND = ttnn.unsqueeze(spatial_1BND, 0)

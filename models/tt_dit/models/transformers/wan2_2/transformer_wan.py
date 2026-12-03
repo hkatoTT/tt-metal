@@ -38,7 +38,7 @@ from ....utils.padding import pad_vision_seq_parallel, torch_pad
 from ....utils.substate import pop_substate, rename_substate
 from ....utils.tensor import bf16_tensor, from_torch, unflatten
 from .attention_wan import WanAttention
-from .cfg_batching import split_passes, stack_passes
+from .cfg_batching import WanCfgBatchingMixin
 
 # Optimal FFN blockings for the CFG-batched rows on WH Galaxy 4x8: ff1 at 720p, and ff2 fused with its reduce-scatter
 # and the residual addcmul at 480p and 720p (matmul on 8x7, reduce-scatter on the rows below it).
@@ -199,9 +199,7 @@ class WanTransformerBlock(Module):
         rope_cos_BANH: fractured N on SP, A (num_heads) on TP
         rope_sin_BANH: fractured N on SP, A (num_heads) on TP
         trans_mat: replicated on SP, replicated D on TP
-        negative_prompt_1BLP: the uncond prompt for CFG batching, laid out like prompt_1BLP (the cond one).
-            spatial_1BND then holds the rows of both passes stacked per device ([1, 1, 2n, D]); the passes share
-            the timestep embedding and the RoPE features.
+        negative_prompt_1BLP: (CFG batching, see cfg_batching) the uncond prompt; prompt_1BLP is then the cond one
 
         Outputs:
         spatial_1BND: fractured N on SP, fractured D on TP
@@ -292,7 +290,7 @@ class WanTransformerBlock(Module):
         return spatial_1BND
 
 
-class WanTransformer3DModel(Module):
+class WanTransformer3DModel(WanCfgBatchingMixin, Module):
     def __init__(
         self,
         *,
@@ -327,7 +325,7 @@ class WanTransformer3DModel(Module):
         # With is_fsdp, ffn_fsdp=False keeps only the FFN weights resident (the rest stays FSDP)
         self.ffn_fsdp = ffn_fsdp
         self.lora_enabled = lora_enabled
-        # Run the cond and uncond passes of classifier-free guidance as one forward (see inner_step_cfg).
+        # Run the cond and uncond passes of classifier-free guidance as one forward (see cfg_batching).
         self.cfg_batch = cfg_batch
         self.fsdp_mesh_axis = self.parallel_config.sequence_parallel.mesh_axis if is_fsdp else None
         self.model_type = model_type
@@ -692,41 +690,6 @@ class WanTransformer3DModel(Module):
             )
         return self._project_out(spatial_1BND, temb_11BD, gather_output=gather_output)
 
-    def inner_step_cfg(
-        self,
-        spatial_1BNI,
-        prompt_1BLP,
-        negative_prompt_1BLP,
-        rope_cos_1HND,
-        rope_sin_1HND,
-        trans_mat,
-        N,
-        timestep,
-        gather_output=True,
-    ):
-        """inner_step for the cond and uncond passes of classifier-free guidance at once.
-
-        Both passes share the latent and the timestep and differ only in the text, so their rows are stacked (see
-        cfg_batching): every row-wise op (norms, projections, FFN) runs once on twice the rows, with one FSDP weight
-        gather instead of two. Returns (cond, uncond), each laid out like the output of inner_step.
-        """
-        temb_11BD, timestep_proj_1BTD = self.prepare_timestep_conditioning(timestep)
-
-        spatial_1BND = stack_passes(self.patch_embedding(spatial_1BNI))
-        spatial_1BND = self._run_blocks(
-            self.blocks,
-            spatial_1BND,
-            prompt_1BLP,
-            timestep_proj_1BTD,
-            N,
-            rope_cos_1HND,
-            rope_sin_1HND,
-            trans_mat,
-            negative_prompt_1BLP=negative_prompt_1BLP,
-        )
-        spatial_1BNI = self._project_out(spatial_1BND, temb_11BD, gather_output=False)
-        return self._split_cfg_output(spatial_1BNI, gather_output=gather_output)
-
     def _project_out(self, spatial_1BND: ttnn.Tensor, temb_11BD: ttnn.Tensor, *, gather_output: bool) -> ttnn.Tensor:
         """Output norm and projection of the last block's output (+ optional SP gather)."""
         scale_shift_1BSD = self.scale_shift_table.data + temb_11BD
@@ -753,19 +716,6 @@ class WanTransformer3DModel(Module):
 
         return spatial_1BNI
 
-    def _split_cfg_output(self, spatial_1BNI: ttnn.Tensor, *, gather_output: bool) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-        """(cond, uncond) of an output on the stacked rows of both CFG passes, each gathered across SP with
-        gather_output."""
-        outputs = split_passes(spatial_1BNI)
-        if gather_output:
-            outputs = tuple(
-                self.ccl_manager.all_gather_persistent_buffer(
-                    output, dim=2, mesh_axis=self.parallel_config.sequence_parallel.mesh_axis
-                )
-                for output in outputs
-            )
-        return outputs
-
     def combined_step(
         self,
         do_classifier_free_guidance: bool,
@@ -782,7 +732,7 @@ class WanTransformer3DModel(Module):
         gather_output: bool = True,
     ) -> ttnn.Tensor:
         if do_classifier_free_guidance and self.cfg_batch:
-            cond, uncond = self.inner_step_cfg(
+            cond, uncond = self.inner_step_cfg_batched(
                 spatial_1BNI,
                 prompt_1BLP,
                 negative_prompt_1BLP,
@@ -837,8 +787,7 @@ class WanTransformer3DModel(Module):
     #   cache_tail: last Bn blocks + output norm/projection (+ optional SP gather).
     #
     # Each piece only takes/returns ttnn tensors and Python scalars so it can be wrapped in a
-    # `Tracer` independently. With CFG batching, `cache_head_cfg` / `cache_tail_cfg` run the head
-    # and the tail on the stacked rows of both passes, and `cache_body` takes the uncond prompt as well.
+    # `Tracer` independently. With CFG batching, `cache_body` takes the uncond prompt as well (see cfg_batching).
     # ------------------------------------------------------------------------------------------
     def _run_blocks(
         self,
@@ -933,56 +882,6 @@ class WanTransformer3DModel(Module):
         ttnn.deallocate(abs_1BND)
         return ttnn.concat([diff_sum_1B11, cur_sum_1B11], dim=3)
 
-    def cache_head_cfg(
-        self,
-        spatial_1BNI: ttnn.Tensor,
-        prompt_1BLP: ttnn.Tensor,
-        negative_prompt_1BLP: ttnn.Tensor,
-        rope_cos_1HND: ttnn.Tensor,
-        rope_sin_1HND: ttnn.Tensor,
-        trans_mat: ttnn.Tensor,
-        N: int | ttnn.Tensor,
-        timestep: ttnn.Tensor,
-        prev_fn_residuals_1BND: list[ttnn.Tensor],
-        valid_11N1: ttnn.Tensor | None = None,
-        *,
-        num_fn_blocks: int,
-    ) -> tuple[ttnn.Tensor, list[ttnn.Tensor], list[ttnn.Tensor], ttnn.Tensor, ttnn.Tensor]:
-        """`cache_head` for the cond and uncond passes at once, with the rows of both stacked as in `inner_step_cfg`.
-
-        Returns ``(spatial_1BND, fn_residuals_1BND, sums_1B12, temb_11BD, timestep_proj_1BTD)``: ``spatial_1BND``
-        holds the stacked rows ([1, 1, 2n, D]); the Fn residuals and the partial sums are per pass, each as
-        `cache_head` returns them, against ``prev_fn_residuals_1BND`` (one per pass), with ``valid_11N1`` masking
-        the padding of each as in `cache_head`.
-        """
-        temb_11BD, timestep_proj_1BTD = self.prepare_timestep_conditioning(timestep)
-
-        spatial_0_1BND = self.patch_embedding(spatial_1BNI)
-        spatial_1BND = self._run_blocks(
-            self.blocks[:num_fn_blocks],
-            stack_passes(spatial_0_1BND),
-            prompt_1BLP,
-            timestep_proj_1BTD,
-            N,
-            rope_cos_1HND,
-            rope_sin_1HND,
-            trans_mat,
-            negative_prompt_1BLP=negative_prompt_1BLP,
-        )
-        spatial_1BND = ttnn.clone(spatial_1BND)
-
-        fn_residuals_1BND, sums_1B12 = [], []
-        for pass_1BND, prev_fn_residual_1BND in zip(split_passes(spatial_1BND), prev_fn_residuals_1BND):
-            fn_residual_1BND = ttnn.subtract(pass_1BND, spatial_0_1BND)
-            ttnn.deallocate(pass_1BND)
-            if valid_11N1 is not None:
-                fn_residual_1BND = ttnn.multiply(fn_residual_1BND, valid_11N1)
-            fn_residuals_1BND.append(fn_residual_1BND)
-            sums_1B12.append(self._fn_residual_sums(fn_residual_1BND, prev_fn_residual_1BND))
-        ttnn.deallocate(spatial_0_1BND)
-
-        return spatial_1BND, fn_residuals_1BND, sums_1B12, temb_11BD, timestep_proj_1BTD
-
     def cache_body(
         self,
         spatial_1BND: ttnn.Tensor,
@@ -1000,7 +899,7 @@ class WanTransformer3DModel(Module):
         """Middle blocks ``[num_fn_blocks, num_layers - num_bn_blocks)``.
 
         Returns ``(spatial_1BND, bn_residual_1BND)`` with ``bn_residual = output - input``. With
-        ``negative_prompt_1BLP``, ``spatial_1BND`` holds the stacked rows of both passes, as in `inner_step_cfg`.
+        ``negative_prompt_1BLP``, ``spatial_1BND`` holds the rows of both CFG passes (see cfg_batching).
         """
         end = len(self.blocks) - num_bn_blocks
         out_1BND = self._run_blocks(
@@ -1047,37 +946,6 @@ class WanTransformer3DModel(Module):
             )
 
         return self._project_out(spatial_1BND, temb_11BD, gather_output=gather_output)
-
-    def cache_tail_cfg(
-        self,
-        spatial_1BND: ttnn.Tensor,
-        prompt_1BLP: ttnn.Tensor,
-        negative_prompt_1BLP: ttnn.Tensor,
-        temb_11BD: ttnn.Tensor,
-        timestep_proj_1BTD: ttnn.Tensor,
-        N: int | ttnn.Tensor,
-        rope_cos_1HND: ttnn.Tensor,
-        rope_sin_1HND: ttnn.Tensor,
-        trans_mat: ttnn.Tensor,
-        *,
-        num_bn_blocks: int,
-        gather_output: bool = True,
-    ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-        """`cache_tail` on the stacked rows of both passes; returns (cond, uncond) like `inner_step_cfg`."""
-        spatial_1BNI = self.cache_tail(
-            spatial_1BND,
-            prompt_1BLP,
-            temb_11BD,
-            timestep_proj_1BTD,
-            N,
-            rope_cos_1HND,
-            rope_sin_1HND,
-            trans_mat,
-            num_bn_blocks=num_bn_blocks,
-            gather_output=False,
-            negative_prompt_1BLP=negative_prompt_1BLP,
-        )
-        return self._split_cfg_output(spatial_1BNI, gather_output=gather_output)
 
 
 class WanCheckpoint:

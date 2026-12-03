@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-import math
+import functools
 
 import torch
 
@@ -19,10 +19,10 @@ from ....parallel.manager import CCLManager
 from ....utils.matmul import get_matmul_config, register_matmul_configs
 from ....utils.substate import pop_substate, rename_substate
 from ....utils.tensor import bf16_tensor
-from .cfg_batching import fold_heads, join_passes, passes_as_batch, split_passes, unfold_heads
+from .cfg_batching import CfgBatchedRingSdpa, attend_folded, join_passes, passes_as_batch
 
-# Optimal attention projection blockings for the CFG-batched rows (WanTransformer3DModel.inner_step_cfg) on WH
-# Galaxy 4x8, at 480p and 720p.
+# Optimal attention projection blockings for the CFG-batched rows (see cfg_batching) on WH Galaxy 4x8, at 480p and
+# 720p.
 register_matmul_configs(
     {
         "8x8": {
@@ -160,18 +160,12 @@ class WanAttention(Module):
             exp_approx_mode=False,  # NOTE: False is more correct
         )
 
-        # With CFG batching, self-attention can fold the cond and uncond passes into the head dim and run one
-        # ring SDPA with twice the heads (see _folds_ring_sdpa). Its workers take the full width and leave the
-        # last row to the CCL, which splits the folded heads' Q chunks more evenly than the per-pass grid.
-        self.fold_sdpa_worker_grid = (full_grid.x, full_grid.y - 1)
-        self.fold_ring_sdpa_program_config = ttnn.SDPAProgramConfig(
-            compute_with_storage_grid_size=self.fold_sdpa_worker_grid,
-            q_chunk_size=ring_sdpa_chunk_size[0],
-            k_chunk_size=ring_sdpa_chunk_size[1],
-            exp_approx_mode=False,  # NOTE: False is more correct
-        )
-        self.fold_dummy_joint_input = bf16_tensor(
-            torch.zeros((1, 2 * self.n_local_heads, 0, self.head_dim)), device=mesh_device
+        self.cfg_batched_ring_sdpa = CfgBatchedRingSdpa(
+            mesh_device=mesh_device,
+            num_heads=self.n_local_heads,
+            head_dim=self.head_dim,
+            chunk_size=ring_sdpa_chunk_size,
+            pass_worker_grid=self.sdpa_worker_grid,
         )
 
         self.use_exp_ring_sdpa = (
@@ -212,22 +206,9 @@ class WanAttention(Module):
             packer_l1_acc=True,
         )
 
-    def _folds_ring_sdpa(self, n: int) -> bool:
-        """Whether CFG-batched self-attention with n rows per pass on each device runs one ring SDPA with the passes
-        folded into the heads, rather than one ring SDPA per pass.
-
-        Each worker takes an even share of the Q chunks of all heads. A folded call has twice the heads on about the
-        same number of workers and is slower per chunk, so it pays off only when its busiest worker gets fewer chunks
-        than in the two per-pass calls together.
-        """
-        chunks = self.n_local_heads * math.ceil(n / self.ring_sdpa_program_config.q_chunk_size)
-        fold_workers = self.fold_sdpa_worker_grid[0] * self.fold_sdpa_worker_grid[1]
-        pass_workers = self.sdpa_worker_grid[0] * self.sdpa_worker_grid[1]
-        return math.ceil(2 * chunks / fold_workers) < 2 * math.ceil(chunks / pass_workers)
-
     def _dummy_joint_input(self, *, folded: bool = False) -> ttnn.Tensor:
         """The empty joint input of the ring SDPA, cast to its input dtype."""
-        dummy_joint = self.fold_dummy_joint_input if folded else self.dummy_joint_input
+        dummy_joint = self.cfg_batched_ring_sdpa.dummy_joint_input if folded else self.dummy_joint_input
         sdpa_input_dtype = getattr(self, "_sdpa_input_dtype", None)
         if sdpa_input_dtype is not None and dummy_joint.dtype != sdpa_input_dtype:
             dummy_joint = ttnn.typecast(dummy_joint, sdpa_input_dtype)
@@ -243,10 +224,9 @@ class WanAttention(Module):
         folded: bool = False,
     ) -> ttnn.Tensor:
         dummy_joint = self._dummy_joint_input(folded=folded)
-        if folded:
-            # folded heads: workers on the first rows, CCL on the last row
-            program_config = self.fold_ring_sdpa_program_config
-            ccl_core_grid_offset = (0, self.fold_sdpa_worker_grid[1])
+        if folded:  # CFG batching, both passes folded into the heads: CCL on the last row
+            program_config = self.cfg_batched_ring_sdpa.program_config
+            ccl_core_grid_offset = self.cfg_batched_ring_sdpa.ccl_core_grid_offset
             use_column_major_ccl = False
         else:
             program_config = self.ring_sdpa_program_config
@@ -309,12 +289,9 @@ class WanAttention(Module):
         *,
         cfg_batched: bool,
     ) -> ttnn.Tensor:
-        """Self-attention SDPA. With cfg_batched, Q / K / V hold the rows of both CFG passes ([1, H, 2n, E]) and each
-        pass attends within itself: the passes are folded into the heads for one SDPA call, or, where one ring SDPA
-        per pass splits the work better (see _folds_ring_sdpa), each pass runs its own ring SDPA."""
         if self.parallel_config.sequence_parallel.factor == 1:
             if cfg_batched:
-                return unfold_heads(self._sdpa(fold_heads(q_BHNE), fold_heads(k_BHNE), fold_heads(v_BHNE)))
+                return attend_folded(self._sdpa, q_BHNE, k_BHNE, v_BHNE)
             return self._sdpa(q_BHNE, k_BHNE, v_BHNE)
 
         # Q and K already cast by norm kernel; cast V (and, in the ring SDPA calls, the dummy joint inputs) to match
@@ -356,28 +333,9 @@ class WanAttention(Module):
             )
             return spatial_BHNE
 
-        if not cfg_batched:
-            return self._ring_sdpa(q_BHNE, k_BHNE, v_BHNE, N)
-        if self._folds_ring_sdpa(q_BHNE.shape[2] // 2):
-            q, k, v = (fold_heads(t) for t in (q_BHNE, k_BHNE, v_BHNE))
-            return unfold_heads(self._ring_sdpa(q, k, v, N, folded=True))
-        passes = zip(split_passes(q_BHNE), split_passes(k_BHNE), split_passes(v_BHNE))
-        return join_passes(*(self._ring_sdpa(q, k, v, N) for q, k, v in passes))
-
-    def _cross_attention_sdpa(
-        self,
-        q_BHNE: ttnn.Tensor,
-        k_BHNE: ttnn.Tensor,
-        v_BHNE: ttnn.Tensor,
-        attn_mask: ttnn.Tensor | None,
-        *,
-        cfg_batched: bool,
-    ) -> ttnn.Tensor:
-        """Cross-attention SDPA. With cfg_batched, Q holds the rows of both CFG passes ([1, H, 2n, E]) and K / V are
-        folded per prompt ([1, 2H, L, E], see _cross_attention_kv), so Q is folded the same way."""
         if cfg_batched:
-            return unfold_heads(self._sdpa(fold_heads(q_BHNE), k_BHNE, v_BHNE))
-        return self._sdpa(q_BHNE, k_BHNE, v_BHNE, attn_mask=attn_mask)
+            return self.cfg_batched_ring_sdpa(functools.partial(self._ring_sdpa, N=N), q_BHNE, k_BHNE, v_BHNE)
+        return self._ring_sdpa(q_BHNE, k_BHNE, v_BHNE, N)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         rename_substate(state, "to_out.0", "to_out")
@@ -450,9 +408,7 @@ class WanAttention(Module):
     def _cross_attention_kv(self, prompt_1BLP: ttnn.Tensor, negative_prompt_1BLP: ttnn.Tensor | None = None):
         """Head-split cross-attention K and V of the prompt: [1, H, L, E] each.
 
-        With the uncond prompt as well (CFG batching), the K / V of the two prompts are stacked and folded into the
-        heads like the query (see cfg_batching): [1, 2H, L, E], head 2h + b holds prompt b (0 = cond, 1 = uncond) of
-        head h.
+        With the uncond prompt as well (CFG batching), the K / V of both prompts are stacked: [1, H, 2L, E].
         """
         prompts = (prompt_1BLP,) if negative_prompt_1BLP is None else (prompt_1BLP, negative_prompt_1BLP)
         key = tuple(id(p) for p in prompts)
@@ -467,7 +423,7 @@ class WanAttention(Module):
         if len(prompts) == 1:
             kv = (ks[0], vs[0])
         else:
-            kv = (fold_heads(join_passes(*ks)), fold_heads(join_passes(*vs)))
+            kv = (join_passes(*ks), join_passes(*vs))
         if self._cross_kv_cache_enabled:
             self._cross_kv_cache[key] = (prompts, kv)
         return kv
@@ -577,10 +533,8 @@ class WanAttention(Module):
         trans_mat: replicated
         addcmul_residual: (optional) residual tensor for fused matmul+addcmul (self-attn only)
         addcmul_gate: (optional) gate tensor for fused matmul+addcmul (self-attn only)
-        negative_prompt_1BLP: (cross-attn with cfg_batched) the uncond prompt, laid out like prompt_1BLP, which is
-            then the cond one
-        cfg_batched: spatial_1BND holds the rows of both classifier-free guidance passes (see cfg_batching); each
-            pass attends within itself, and cross-attention attends to the prompt of its pass
+        negative_prompt_1BLP: (cross-attn with cfg_batched) the uncond prompt; prompt_1BLP is then the cond one
+        cfg_batched: spatial_1BND holds the rows of both classifier-free guidance passes (see cfg_batching)
 
         If prompt_1BLP is not provided, run self-attention.
         Otherwise, run cross-attention on prompt.
@@ -619,8 +573,7 @@ class WanAttention(Module):
         use_ring_sdpa = self.parallel_config.sequence_parallel.factor > 1
         norm_output_dtype = sdpa_input_dtype if (use_ring_sdpa and prompt_1BLP is None) else None
 
-        # Norm spatial before splitting heads. Both CFG passes go to the norm as a batch of 2, so that RoPE
-        # applies to each pass; the output keeps the rows of each head in pass order ([1, H, 2n, E]).
+        # Norm spatial before splitting heads
         def norm_heads(norm, x_1BNF):
             return norm(
                 passes_as_batch(x_1BNF) if cfg_batched else x_1BNF,
@@ -652,7 +605,10 @@ class WanAttention(Module):
             )
             q_BHNE = norm_heads(self.norm_q, q_1BNF)
             k_BHNE, v_BHNE = self._cross_attention_kv(prompt_1BLP, negative_prompt_1BLP)
-            spatial_BHNE = self._cross_attention_sdpa(q_BHNE, k_BHNE, v_BHNE, cross_attn_mask, cfg_batched=cfg_batched)
+            if cfg_batched:
+                spatial_BHNE = attend_folded(self._sdpa, q_BHNE, k_BHNE, v_BHNE)
+            else:
+                spatial_BHNE = self._sdpa(q_BHNE, k_BHNE, v_BHNE, attn_mask=cross_attn_mask)
 
         spatial_1BND = ttnn.transformer.concatenate_heads(spatial_BHNE)
         spatial_1BND = ttnn.unsqueeze(spatial_1BND, 0)

@@ -291,8 +291,8 @@ def test_wan_transformer_block(
     rope_sin_padded = pad_vision_seq_parallel(rope_sin_stack, num_devices=sp_factor)
     cfg_batch = B == 2
     if cfg_batch:
-        # Like WanTransformer3DModel.inner_step_cfg: the rows of both passes stacked per device, so that SP shard i
-        # of the global [1, 1, 2 * Np, D] is [batch-0 rows of shard i; batch-1 rows of shard i]
+        # Like WanTransformer3DModel.inner_step_cfg_batched: the rows of both passes stacked per device, so that SP
+        # shard i of the global [1, 1, 2 * Np, D] is [batch-0 rows of shard i; batch-1 rows of shard i]
         Np = spatial_padded.shape[2]
         n_local = Np // sp_factor
         spatial_padded = (
